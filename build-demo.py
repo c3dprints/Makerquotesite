@@ -11,7 +11,7 @@ disabled (with a toast), smaller header logo for the framed view, demo pill.
 Run this whenever admin.html changes so the demo matches the app.
 """
 
-import datetime, json, os, re, signal, subprocess, sys, tempfile, time
+import datetime, json, os, re, signal, sqlite3, subprocess, sys, tempfile, time
 import urllib.request
 
 _REPO_CANDIDATES = [os.environ.get("MAKERQ_REPO") or "",
@@ -65,6 +65,60 @@ def demo_license():
         return gen_license.mint_key("Demo Shop", "demo@makerq.io", "lifetime", 0, private_key=raw.hex())[0], pub.hex()
 
 
+# Prices, payments and dates per sample job: (price, cost, paid, days since it came in, print target, printed)
+JOBS = {
+    "Jordan Alvarez": (145.0, 58.0, False, 3, 2, 0),
+    "Marisol Chen": (96.0, 37.0, False, 6, 4, 0),
+    "Devin Wright": (120.0, 49.0, True, 9, 12, 7),
+    "Priya Nair": (None, None, False, 0, 0, 0),
+    "Sam Okafor": (None, None, False, 1, 0, 0),
+    "Lena Fischer": (185.0, 72.0, True, 16, 1, 1),
+    "Owen Brooks": (34.0, 12.0, False, 5, 2, 0),
+    "Hannah Lee": (78.0, 27.0, True, 5, 6, 0),
+}
+PRINTERS = [("Bambu X1C", "DEMO-X1C-0001", "#1f6feb", "Printing"),
+            ("Bambu P1S", "DEMO-P1S-0002", "#0f9d74", "Printing"),
+            ("Bambu P1P", "DEMO-P1P-0003", "#8a5cf6", "Printing"),
+            ("Bambu A1 mini", "DEMO-A1M-0004", "#ff8c3a", "Available")]
+EQUIPMENT = [
+    {"name": "Bambu X1C", "type": "3D printer", "makemodel": "Bambu Lab X1 Carbon", "notes": "Main PETG and ABS machine.",
+     "parts": [{"name": "Hardened 0.4 mm hotend", "url": "https://example.com/hotend", "onhand": 2, "note": ""},
+               {"name": "Textured PEI plate", "url": "https://example.com/pei-plate", "onhand": 0, "note": "Reorder"}]},
+    {"name": "Vinyl cutter", "type": "Vinyl cutter", "makemodel": "Desktop 12 in", "notes": "Stickers and paint masks.",
+     "parts": [{"name": "Fine point blade", "url": "https://example.com/blade", "onhand": 3, "note": ""}]},
+]
+INVENTORY = [
+    {"material": "PLA", "color": "Matte Black", "grams": 2400, "reorder_at": 500, "cost_per_kg": 20},
+    {"material": "PLA", "color": "Metallic Silver", "grams": 850, "reorder_at": 500, "cost_per_kg": 24},
+    {"material": "PETG", "color": "Black", "grams": 320, "reorder_at": 500, "cost_per_kg": 22},
+    {"material": "ABS", "color": "White", "grams": 1000, "reorder_at": 300, "cost_per_kg": 23},
+]
+
+
+def seed_db(path):
+    """Fields no single endpoint sets in one go, written straight to the throwaway database."""
+    db = sqlite3.connect(path, timeout=15)
+    try:
+        # 1.1.178 added printers.color to Postgres but not to the SQLite schema.
+        if "color" not in [r[1] for r in db.execute("PRAGMA table_info(printers)")]:
+            db.execute("ALTER TABLE printers ADD COLUMN color TEXT")
+        have = {r[1] for r in db.execute("PRAGMA table_info(quote_requests)")}
+        for name, (price, cost, paid, age, target, done) in JOBS.items():
+            vals = {"created_at": days_from_today(-age) + "T14:20:00+00:00",
+                    "print_target": target, "print_done": done}
+            if price:
+                vals.update(quoted_price=price, final_price=price, actual_cost=cost,
+                            quote_sent_at=days_from_today(1 - age) + "T10:05:00+00:00")
+            if paid:
+                vals.update(paid=1, payment_state="paid", paid_at=days_from_today(2 - age) + "T16:00:00+00:00")
+            vals = {k: v for k, v in vals.items() if k in have}
+            db.execute("UPDATE quote_requests SET %s WHERE name=?" % ", ".join(k + "=?" for k in vals),
+                       [*vals.values(), name])
+        db.commit()
+    finally:
+        db.close()
+
+
 def record_canned():
     data_dir = tempfile.mkdtemp(prefix="mq_demo_")
     key, demo_pub = demo_license()
@@ -116,10 +170,24 @@ def record_canned():
                     http("PATCH", f"/admin/requests/{r['id']}/status", tok, {"status": want[nm]})
                 except Exception:
                     pass
-        try:
-            http("POST", "/admin/printers", tok, {"name": "Bambu X1C", "model": "X1 Carbon", "status": "Printing"})
-        except Exception:
-            pass
+        seed_db(env["SQLITE_PATH"])
+        ids = {r.get("name"): r["id"] for r in http("GET", "/admin/requests", tok)}
+        pids = []
+        for name, serial, color, status in PRINTERS:
+            pr = http("POST", "/admin/printers", tok, {"name": name, "serial": serial, "color": color})["printer"]
+            http("PATCH", f"/admin/printers/{pr['id']}", tok, {"status": status})
+            pids.append(pr["id"])
+        for who, pid in (("Devin Wright", pids[0]), ("Marisol Chen", pids[1])):
+            http("PATCH", f"/admin/requests/{ids[who]}/assign-printer", tok, {"printer_id": pid})
+        http("PUT", "/admin/settings/equipment", tok, {"items": EQUIPMENT})
+        http("PUT", "/admin/settings/inventory", tok, {"items": INVENTORY})
+        http("PUT", "/admin/settings/invoice", tok, {"business_name": "Demo Shop", "email": "demo@makerq.io"})
+        invoices = {}
+        for who in ("Lena Fischer", "Devin Wright", "Marisol Chen"):
+            iv = http("POST", "/admin/invoices", tok, {"request_id": ids[who], "from_quote": True})
+            if JOBS[who][2]:
+                http("PUT", f"/admin/invoices/{iv['id']}", tok, dict(iv, status="paid"))
+            invoices[iv["id"]] = http("GET", f"/admin/invoices/{iv['id']}", tok)
         # Folders, including a subfolder, so the demo shows the folder tree and drag and drop.
         try:
             ids = {r.get("name"): r["id"] for r in http("GET", "/admin/requests", tok)}
@@ -142,15 +210,23 @@ def record_canned():
         for ep in ["/health", "/admin/requests", "/admin/license", "/admin/analytics", "/admin/account",
                    "/admin/settings/email", "/admin/settings/smtp", "/admin/settings/shop-links",
                    "/admin/settings/pricing", "/admin/forms", "/admin/production-queue",
-                   "/admin/folders", "/admin/printers", "/admin/edit-lock", "/cloud/info",
+                   "/admin/folders", "/admin/edit-lock", "/cloud/info",
                    "/admin/settings/project-number", "/admin/settings/invoice", "/admin/settings/inventory",
                    "/admin/settings/workform", "/admin/settings/roll-products", "/admin/settings/supplies",
                    "/admin/settings/quote-template", "/admin/settings/checkout-links",
-                   "/admin/settings/auto-logout", "/admin/failures/summary"]:
+                   "/admin/settings/auto-logout", "/admin/failures/summary",
+                   "/admin/analytics/summary", "/admin/reports", "/admin/audit", "/admin/notifications",
+                   "/admin/invoices", "/admin/invoices/pick-list", "/admin/invoices/quotes-pick-list",
+                   "/admin/settings/equipment", "/admin/settings/nav-menu", "/admin/settings/folder-colors",
+                   "/admin/automations"]:
             try:
                 canned[ep] = http("GET", ep, tok)
             except Exception as ex:
                 print("skip", ep, ex)
+        for iid, iv in invoices.items():
+            canned[f"/admin/invoices/{iid}"] = iv
+        canned["/admin/heard-from"] = {"answered": True}
+        canned["/admin/notifications"] = {"items": [], "unread": 0}
         return canned
     finally:
         proc.send_signal(signal.SIGTERM)
@@ -175,26 +251,6 @@ def enrich(canned):
         acct["username"] = acct.get("username") or "admin"
         acct["password_is_default"] = False
         canned["/admin/account"] = acct
-    except Exception:
-        pass
-    # The seed requests carry no prices/payments, so the analytics view is all
-    # zeros. Fill in coherent numbers (4 approved-or-beyond of 6 quotes sent, a
-    # handful of completed/paid jobs) so the dashboard reads like a real shop.
-    try:
-        a = canned.get("/admin/analytics")
-        if isinstance(a, dict):
-            a.update({
-                "quotes_sent_count": 6,        # conversion = 4 of 6 -> ~67%
-                "approved_or_beyond_count": 4,
-                "average_quote": 78.5,
-                "quoted_open_value": 214.0,    # 2 open quotes still out
-                "active_job_value": 312.0,     # approved + printing in progress
-                "revenue_tracked": 402.0,
-                "actual_cost_tracked": 179.0,
-                "estimated_profit": 223.0,     # margin = 223/402 -> ~55%
-                "collected_revenue": 402.0,
-                "paid_orders_count": 3,
-            })
     except Exception:
         pass
     reqs = canned.get("/admin/requests", []) or []
@@ -255,6 +311,15 @@ def enrich(canned):
                                 f"{cfg['summary'].split('. ')[0]}.")
         r["uploaded_files"] = [stl(fn, g, h) for (fn, g, h) in cfg["files"]]
 
+    # The Production board lists the same jobs: give them their due dates and print times.
+    queue = canned.get("/admin/production-queue") or {}
+    for job in queue.get("jobs", []):
+        r = by_name.get(job.get("name")) or {}
+        job["due_date"] = r.get("due_date") or r.get("deadline")
+        job["est_hours"] = (plan.get(job.get("name")) or {}).get("hours", 4.5)
+    for pr in queue.get("printers", []):
+        pr["assigned_hours"] = sum(j["est_hours"] for j in queue["jobs"] if j.get("assigned_printer_id") == pr["id"])
+
     # per-customer email log for a few requests that have been quoted/approved
     log_plan = {"Owen Brooks": [("Quote sent", True), ("Checkout link sent", True)],
                 "Marisol Chen": [("Quote sent", True), ("Approval link sent", True), ("Order approved", True)],
@@ -281,9 +346,37 @@ def build(canned):
 window.__DEMO__ = """ + json.dumps(canned) + """;
 try{ localStorage.setItem("c3d_admin_token","demo-token"); }catch(e){}
 /* Pre-dismiss the first-run guided-tour prompt so the demo opens straight to the board. */
+/* Always open on the list, projects on the left and the open project on the right. */
+try{ localStorage.setItem("c3d_view_mode","list"); localStorage.removeItem("mq_portrait_layout");
+     if(!localStorage.getItem("mq_production_view")) localStorage.setItem("mq_production_view","grid"); }catch(e){}
 try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_done","1"); }catch(e){}
 (function(){
+  /* Sample dates were recorded on the build day: move them so due dates never go stale. */
+  (function(){
+    var off = Math.round((new Date(new Date().toDateString()) - new Date('""" + TODAY.isoformat() + """T00:00:00'))/864e5);
+    if(!(off>0)) return;
+    window.__DEMO__ = JSON.parse(JSON.stringify(window.__DEMO__).replace(/"(\\d{4})-(\\d\\d)-(\\d\\d)(?=["T ])/g, function(_,y,m,d){
+      return '"'+new Date(Date.UTC(+y,+m-1,+d+off)).toISOString().slice(0,10); }));
+  })();
   var D = window.__DEMO__;
+  /* Pretend printers for the Live Monitor: progress creeps up while the page is open. */
+  var T0 = Date.now(), Q = D["/admin/production-queue"] = D["/admin/production-queue"]||{printers:[],jobs:[]};
+  var LIVE = {"DEMO-X1C-0001":["RUNNING",62,148],"DEMO-P1S-0002":["RUNNING",27,305],
+              "DEMO-P1P-0003":["PAUSE",81,46],"DEMO-A1M-0004":["IDLE",0,0]};
+  function liveStatus(){
+    var o = {}, step = Math.floor((Date.now()-T0)/20000);
+    Object.keys(LIVE).forEach(function(k){ var v=LIVE[k], run=v[0]==="RUNNING";
+      o[k] = {connected:true, state:v[0], progress:run?Math.min(99,v[1]+step):v[1], remaining_min:run?Math.max(1,v[2]-step*3):v[2]}; });
+    return o;
+  }
+  var lmOn = true;
+  function lmState(){ return {enabled:lmOn, status:lmOn?liveStatus():{}, printers:Object.keys(LIVE).map(function(k,i){
+    return {serial:k, ip:"192.168.1."+(50+i), has_code:true, type:"bambu"}; })}; }
+  window.__mqDemoPrinters = {
+    printer_mon_get:function(){ return Promise.resolve(lmState()); },
+    printer_mon_status:function(){ return Promise.resolve(lmState()); },
+    printer_mon_set:function(c){ if(c && typeof c==="object" && "enabled" in c) lmOn=!!c.enabled; return Promise.resolve(Object.assign({ok:true}, lmState())); }
+  };
   var S={kwh:0.25,watts:150,spool_usd:25,spool_g:1000,nozzle_cost:12,nozzle_hours:600,
          sheet_cost:30,sheet_prints:800,shipping:8,boxing:2,tax:7,markup:100,labor_rate:25};
   function mny(v){ return Math.round(v*100)/100; }
@@ -314,6 +407,43 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
         cad_fee:mny(p.cad_fee||0),rush_fee:mny(p.rush_fee||0),fail_overhead:mny(withFail-direct),
         complexity_added_cost:mny(adj-withFail)},
       customer_quote:demoQuoteText(q,h,g,sell,sell*q,p.include_shipping)};
+  }
+  /* Invoices live in memory: create, edit, delete, with the same totals the app shows. */
+  function demoInvoice(path, method, body){
+    var L = D["/admin/invoices"] = D["/admin/invoices"]||{invoices:[]}, reqs = D["/admin/requests"]||[];
+    function sync(iv){
+      var n=function(v){ return Math.max(0, Number(v)||0); }, t=iv.tax||{}, sh=iv.shipping||{};
+      (iv.items||[]).forEach(function(i){ i.total=mny(n(i.qty)*n(i.unit_price)); });
+      var sub=(iv.items||[]).reduce(function(a,i){return a+i.total},0), disc=Math.min(n(iv.discount),sub), taxable=sub-disc;
+      var tax=t.mode==="percent"?taxable*Math.min(n(t.rate),100)/100:t.mode==="fixed"?n(t.amount):0;
+      var ship=sh.mode==="fixed"?n(sh.amount):0;
+      iv.totals={subtotal:mny(sub), discount:mny(disc), taxable:mny(taxable), tax:mny(tax), shipping:mny(ship), total:mny(taxable+tax+ship)};
+      iv.total=iv.totals.total;
+      var row=L.invoices.find(function(x){return x.id===iv.id}); if(!row){ row={id:iv.id}; L.invoices.unshift(row); }
+      Object.assign(row,{request_id:iv.request_id||null, number:iv.number, status:iv.status, total:iv.total, customer:(iv.bill_to||{}).name||""});
+      D["/admin/invoices/"+iv.id]=iv; return iv;
+    }
+    function line(r){ var q=Math.max(1,r.quantity||1); return {desc:r.project_name||r.project_description||"3D print", qty:q,
+      unit_price:mny((Number(r.final_price||r.quoted_price)||0)/q)}; }
+    function find(id){ return reqs.find(function(r){return Number(r.id)===Number(id)}); }
+    function create(rid){
+      var old=rid&&L.invoices.find(function(x){return Number(x.request_id)===Number(rid)}); if(old) return D["/admin/invoices/"+old.id];
+      var tpl=D["/admin/invoices/"+(L.invoices[0]||{}).id]; if(!tpl) tpl=D.__invoice_tpl__||{};
+      var iv=JSON.parse(JSON.stringify(tpl)), id=(D.__inv_next__=(D.__inv_next__||100)+1), r=rid&&find(rid);
+      Object.assign(iv,{id:id, number:"INV-0"+id, status:"draft", request_id:r?r.id:null, project:null, message:"", discount:0,
+        items:r&&(r.final_price||r.quoted_price)?[line(r)]:[], bill_to:{name:r?r.name:"",email:r?r.email:"",phone:"",address:""}});
+      return sync(iv);
+    }
+    if (path === "/admin/invoices" && method === "POST") return J(create(body.request_id));
+    var m=path.match(/^\\/admin\\/invoices\\/(\\d+)(?:\\/([a-z-]+))?$/), iv=m&&D["/admin/invoices/"+m[1]];
+    if (!iv) return J({detail:"Invoice not found"}, 404);
+    if (!m[2] && method === "DELETE") { D.__invoice_tpl__=iv; delete D[path]; L.invoices=L.invoices.filter(function(x){return x.id!==iv.id}); return J({success:true}); }
+    if (!m[2]) return J(sync(Object.assign(iv, body)));
+    if (m[2] === "add-line") { iv.items=(iv.items||[]).concat([{desc:body.desc||"", qty:body.qty||1, unit_price:body.unit_price||0}]); return J(sync(iv)); }
+    if (m[2] === "add-quotes") { iv.items=(iv.items||[]).concat((body.request_ids||[]).map(find).filter(Boolean).map(line)); return J(sync(iv)); }
+    if (m[2] === "from-quote") { var rq=find(iv.request_id); if(rq) iv.items=(iv.items||[]).concat([line(rq)]); return J(sync(iv)); }
+    if (m[2] === "send") { iv.status="sent"; return J(Object.assign({success:true, demo:true, sent_to:(iv.bill_to||{}).email||"customer@example.com"}, sync(iv))); }
+    return J({detail:"Not available in this demo."}, 400);
   }
   function J(obj, status){
     return Promise.resolve(new Response(JSON.stringify(obj), {status: status||200, headers:{"Content-Type":"application/json"}}));
@@ -367,6 +497,19 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
         list.forEach(function(r){ if(Number(r.folder_id)===Number(fo.id)) r.folder_id = up; });
         F.forEach(function(x){ if(Number(x.parent_id)===Number(fo.id)) x.parent_id = up; });
         F.splice(F.indexOf(fo),1); recount(); return J({success:true}); } }
+    if (path === "/admin/printers" && method === "POST") {
+      var np = {id:Q.printers.reduce(function(a,p){return Math.max(a,p.id)},0)+1, name:String(body.name||"Printer"),
+                serial:body.serial||null, color:null, status:"Available", assigned_jobs:0, assigned_hours:0};
+      Q.printers.push(np); return J({success:true, printer:np}); }
+    var pm = path.match(/^\\/admin\\/printers\\/(\\d+)$/);
+    if (pm) { var pi = Q.printers.findIndex(function(p){return p.id===Number(pm[1])});
+      if (pi < 0) return J({detail:"Printer not found"}, 404);
+      if (method === "DELETE") { Q.printers.splice(pi,1);
+        Q.jobs.forEach(function(j){ if(j.assigned_printer_id===Number(pm[1])) j.assigned_printer_id=null; }); return J({success:true}); }
+      Object.assign(Q.printers[pi], body); return J({success:true, printer:Q.printers[pi]}); }
+    if (/^\\/admin\\/settings\\/(equipment|inventory|folder-colors|nav-menu|roll-products|supplies)$/.test(path) && method === "PUT") {
+      D[path] = Object.assign({}, D[path]||{}, body); return J(Object.assign({success:true}, D[path])); }
+    if (/^\\/admin\\/invoices/.test(path)) return demoInvoice(path, method, body);
     var mid = path.match(/^\\/admin\\/requests\\/(\\d+)\\/([a-z-]+)$/);
     if (mid) {
       var r = findReq(mid[1]); var act = mid[2];
@@ -408,7 +551,16 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
         return J({success:true, sent_to:(r.email||"customer@example.com"), demo:true, request:r}); }
       if (act === "send-checkout" || act === "send-portal-link" || act === "send-customer-orders" || act === "tracking")
         return J({success:true, sent_to:(r.email||"customer@example.com"), demo:true, request:r});
-      if (act === "assign-printer") return J({success:true, request:r});
+      if (act === "assign-printer") {
+        Q.jobs.forEach(function(j){ if(Number(j.id)===Number(r.id)) j.assigned_printer_id = body.printer_id; });
+        Q.printers.forEach(function(p){ var js=Q.jobs.filter(function(j){return j.assigned_printer_id===p.id});
+          p.assigned_jobs=js.length; p.assigned_hours=js.reduce(function(a,j){return a+(j.est_hours||0)},0); });
+        return J({success:true, request:r}); }
+      if (act === "print-tracker") {
+        if (body.target != null) r.print_target = Math.max(0, Math.min(1000, body.target|0));
+        if (body.done != null) r.print_done = Math.max(0, body.done|0);
+        if (body.done_delta != null) r.print_done = Math.max(0, (r.print_done||0) + (body.done_delta|0));
+        return J({success:true, target:r.print_target||0, done:r.print_done||0}); }
       return J({success:true, demo:true, request:r});
     }
     if (path === "/admin/requests" && method === "POST") {
@@ -425,11 +577,19 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
 #mq-demo-bar a{color:#33ccff;text-decoration:none}#mq-demo-bar a:hover{text-decoration:underline}
 /* framed-view sizing: smaller header logo */
 header .brand img{height:56px!important}
+#email-view .settings-tabs >:not([data-tab="inventory"]):not([data-tab="appearance"]){display:none!important}
 </style>
 """
     marker = "<script>\nconst API_BASE="
     assert admin.count(marker) == 1, "API_BASE script marker not found"
     demo = admin.replace(marker, shim + marker)
+
+    # Point only the Live Monitor at the pretend printers. Faking window.pywebview itself would also
+    # switch on the desktop app's clipboard handling, which breaks Ctrl+V in a normal browser.
+    bridge = "window.pywebview&&window.pywebview.api&&window.pywebview.api.printer_mon_status"
+    assert demo.count(bridge) == 1, "printer bridge check not found"
+    demo = demo.replace(bridge, "window.__mqDemoPrinters")
+    demo = demo.replace("window.pywebview.api.printer_mon_", "window.__mqDemoPrinters.printer_mon_")
 
     # remove the header Settings button (robust to inline style changes)
     demo, n = re.subn(r'<button[^>]*onclick="openEmailImport\(\)".*?</button>', "", demo, flags=re.S)
@@ -439,6 +599,11 @@ header .brand img{height:56px!important}
     tail = """<script>
 /* demo: settings disabled everywhere (setup checklist etc.) */
 window.openEmailImport = function(){ try{ toast("Settings are disabled in this demo.","error"); }catch(e){} };
+/* demo: Inventory and the theme picker are the two Settings pages that stay open to visitors */
+window.openSettingsTab = function(n){
+  if (n !== "inventory" && n !== "appearance") return window.openEmailImport();
+  closeAllOverlays(); document.getElementById("email-view").classList.remove("hidden"); showSettingsTab(n);
+};
 /* demo: prefill the quote calculator with a sample job on every selection */
 (function(){
   function fill(){ var g=document.getElementById("grams"), h=document.getElementById("hours");
@@ -446,6 +611,14 @@ window.openEmailImport = function(){ try{ toast("Settings are disabled in this d
   fill();
   var _sr = window.selectRequest;
   window.selectRequest = function(id){ var out=_sr(id); setTimeout(fill, 80); return out; };
+})();
+/* demo: open a project on load so the right side is never blank (not on phones, where it would cover the list) */
+(function(){
+  var tries=0, t=setInterval(function(){
+    if (++tries>40 || selectedRequest || window.innerWidth<=640) return clearInterval(t);
+    var r=(requests||[]).find(function(x){return x.name==="Devin Wright"}); if(!r) return;
+    clearInterval(t); window.selectRequest(r.id); window.scrollTo(0,0);
+  },150);
 })();
 </script>
 <div id="mq-demo-bar">Interactive demo, sample data, nothing is saved.<a href="../" target="_top">&larr; Back to MakerQ</a></div>

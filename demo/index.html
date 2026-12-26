@@ -45,7 +45,7 @@ a{color:inherit;text-decoration:none}
   border-radius:11px;cursor:pointer;border:none;background:linear-gradient(135deg,var(--orange),var(--orange-l));
   color:#fff;box-shadow:0 8px 26px rgba(255,107,26,.35);transition:transform .12s,filter .2s}
 .btn:hover{filter:brightness(1.07);transform:translateY(-2px)}
-.wrap{max-width:1200px;margin:0 auto;padding:34px 24px 60px;text-align:center}
+.wrap{max-width:1200px;margin:0 auto;padding:34px 24px 22px;text-align:center}
 h1{font-size:clamp(26px,4vw,38px);margin:0 0 8px;letter-spacing:-.5px}
 h1 .grad{background:linear-gradient(100deg,var(--blue-l),var(--orange-l));-webkit-background-clip:text;
   background-clip:text;color:transparent}
@@ -160,6 +160,11 @@ html[data-theme="light"] body{--art:rgba(19,35,58,.05)}
 body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background-color:var(--art);
   -webkit-mask:url(../img/lineart.svg) 0 0/1200px auto repeat;mask:url(../img/lineart.svg) 0 0/1200px auto repeat}
 @media(max-width:700px){body::before{-webkit-mask-size:760px auto;mask-size:760px auto}}
+/* The demo gets the full window width so the app shows projects on the left and the open project on the
+   right (it stacks them below 1200px). The heading and the video keep their own narrower width. */
+.demo-wide{max-width:1760px;margin:0 auto;padding:0 24px 60px;text-align:center}
+.demo-wide iframe{height:min(88vh,1040px);min-height:600px}
+@media(max-width:700px){.demo-wide{padding:0 10px 40px}}
 /* 35-second video tour above the interactive demo */
 .vid{max-width:1100px;margin:0 auto 6px;border-radius:16px;overflow:hidden;border:1px solid var(--border);background:#000}.vid video{display:block;width:100%;height:auto}
 </style>
@@ -206,7 +211,9 @@ body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;ba
   <h1>Take MakerQ for a <span class="grad">test drive</span></h1>
   <p class="sub">This is the real MakerQ dashboard with sample data. Click around, drag jobs across the board, open a request. Nothing is saved, refresh to reset.</p>
   <div class="vid"><video controls playsinline preload="metadata" poster="makerq-demo-poster.jpg" width="1280" height="800" aria-label="A 35-second tour of MakerQ"><source src="makerq-demo.mp4" type="video/mp4"></video></div>
-  <p class="sub" style="margin-top:26px">Watched the tour? Now try it yourself:</p>
+  <p class="sub" style="margin:26px auto 0">Watched the tour? Now try it yourself:</p>
+</div>
+<div class="demo-wide">
   <div class="frame">
     <div class="chrome">
       <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
