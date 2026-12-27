@@ -94,14 +94,22 @@ INVENTORY = [
     {"material": "ABS", "color": "White", "grams": 1000, "reorder_at": 300, "cost_per_kg": 23},
 ]
 
+# Conversations for the Messages drawer: (who, days ago, time, text), the pinned update, still unread.
+THREADS = {
+    "Devin Wright": ([("customer", 8, "15:12", "Payment sent. Could the bases be 25 mm round?"),
+                      ("shop", 8, "16:40", "Got it, thank you. 25 mm round bases it is."),
+                      ("shop", 1, "10:05", "7 of your 12 miniatures are printed and they look great. The rest are on the printer now.")],
+                     "7 of your 12 miniatures are printed and they look great. The rest are on the printer now.", 0),
+    "Marisol Chen": ([("shop", 3, "09:30", "Your frame is approved and in line to print."),
+                      ("customer", 0, "08:15", "Thanks! Can the arms be a little thicker near the motor mounts?")], "", 1),
+    "Owen Brooks": ([("customer", 1, "18:20", "Does the stand fit a phone with a thick case?")], "", 1),
+}
+
 
 def seed_db(path):
     """Fields no single endpoint sets in one go, written straight to the throwaway database."""
     db = sqlite3.connect(path, timeout=15)
     try:
-        # 1.1.178 added printers.color to Postgres but not to the SQLite schema.
-        if "color" not in [r[1] for r in db.execute("PRAGMA table_info(printers)")]:
-            db.execute("ALTER TABLE printers ADD COLUMN color TEXT")
         have = {r[1] for r in db.execute("PRAGMA table_info(quote_requests)")}
         for name, (price, cost, paid, age, target, done) in JOBS.items():
             vals = {"created_at": days_from_today(-age) + "T14:20:00+00:00",
@@ -334,6 +342,21 @@ def enrich(canned):
                             "emails": [{"request_id": rid, "label": subj, "ok": ok, "sent_at": stamps[i % len(stamps)]}
                                        for i, (subj, ok) in enumerate(items)]}
     canned["__emails__"] = emails
+
+    threads, mid = {}, 0
+    for name, (msgs, note, unread) in THREADS.items():
+        r = by_name.get(name)
+        if not r:
+            continue
+        rows = []
+        for sender, ago, at, text in msgs:
+            mid += 1
+            rows.append({"id": mid, "sender": sender, "body": text, "created_at": f"{days_from_today(-ago)}T{at}:00+00:00"})
+        threads[str(r["id"])] = {"messages": rows, "note": note, "has_photo": False, "liked": bool(note),
+                                 "shared": True, "retention_days": 30}
+        r["unread_messages"] = unread
+        r["customer_status_note"], r["customer_liked"] = note, bool(note)
+    canned["__threads__"] = threads
     return canned
 
 def build(canned):
@@ -445,10 +468,34 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
     if (m[2] === "send") { iv.status="sent"; return J(Object.assign({success:true, demo:true, sent_to:(iv.bill_to||{}).email||"customer@example.com"}, sync(iv))); }
     return J({detail:"Not available in this demo."}, 400);
   }
+  /* Messages drawer: threads live in memory, nothing is ever emailed. */
+  function demoThread(r){ var T=D.__threads__=D.__threads__||{};
+    return T[r.id]=T[r.id]||{messages:[], note:"", has_photo:false, liked:false, shared:false, retention_days:30}; }
+  function demoMessages(r, sub, method, body, raw){
+    var t=demoThread(r), extra={}, m;
+    function pin(text){ t.note=text; t.liked=false; t.has_photo=false; t.photo=null; r.customer_status_note=text; r.customer_liked=false; }
+    if (sub==="pinned-update") pin("");
+    else if (sub==="messages/seen") { r.unread_messages=0; return J({success:true}); }
+    else if ((m=sub.match(/^messages\\/(\\d+)\\/pin$/))) { var x=t.messages.find(function(q){return q.id===Number(m[1])}); if(x) pin(x.body); }
+    else if ((m=sub.match(/^messages\\/(\\d+)$/)) && method==="DELETE") t.messages=t.messages.filter(function(q){return q.id!==Number(m[1])});
+    else if (method==="POST") {
+      var file=null; if (raw instanceof FormData) { file=raw.get("file"); body={body:raw.get("body")||"Here is a new photo of your order.", email:raw.get("email")||"", pin:true}; }
+      if (!String(body.body||"").trim()) return J({detail:"Write something first."}, 400);
+      if (body.email && !r.email) r.email=body.email;
+      D.__msg_next__=(D.__msg_next__||1000)+1;
+      t.messages.push({id:D.__msg_next__, sender:"shop", body:body.body, created_at:new Date().toISOString()});
+      t.shared=true; r.unread_messages=0; if (body.pin) pin(body.body); if (file) { t.has_photo=true; t.photo=file; }
+      extra={success:true, demo:true, email_sent:true, email_reason:""};
+    }
+    return J(Object.assign({}, t, {photo:undefined, email:r.email||""}, extra));
+  }
   function J(obj, status){
     return Promise.resolve(new Response(JSON.stringify(obj), {status: status||200, headers:{"Content-Type":"application/json"}}));
   }
-  window.fetch = function(url, opts){
+  /* A real server never answers before the page has finished loading, so neither does this one. */
+  var ready = new Promise(function(ok){ document.readyState==="loading" ? document.addEventListener("DOMContentLoaded", ok) : ok(); });
+  window.fetch = function(url, opts){ return ready.then(function(){ return answer(url, opts); }); };
+  function answer(url, opts){
     opts = opts || {};
     var method = (opts.method || "GET").toUpperCase();
     var path = String(url).replace(/^https?:\\/\\/[^\\/]+/, "").split("?")[0];
@@ -461,7 +508,13 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
       return J(demoCalc(body));
     }
     if (method === "GET") {
+      if (path === "/admin/notifications") { var um={}; (D["/admin/requests"]||[]).forEach(function(r){ if(r.unread_messages) um[r.id]=r.unread_messages; });
+        return J(Object.assign({}, D[path]||{}, {unread_messages:um})); }
       if (D[path] !== undefined) return J(D[path]);
+      var mg = path.match(/^\\/admin\\/requests\\/(\\d+)\\/(messages|customer-image)$/);
+      if (mg) { var mr=(D["/admin/requests"]||[]).find(function(x){return x.id==mg[1]}); if(!mr) return J({detail:"Not found"}, 404);
+        if (mg[2]==="messages") return demoMessages(mr, "messages", "GET", {});
+        var ph=demoThread(mr).photo; return ph ? Promise.resolve(new Response(ph)) : J({detail:"Not found"}, 404); }
       var m = path.match(/^\\/admin\\/requests\\/(\\d+)$/);
       if (m) { var r=(D["/admin/requests"]||[]).find(function(x){return x.id==m[1]}); return J(r||{}); }
       if (/portal-link$/.test(path)) return J({url:"https://makerq-demo.example/portal/sample"});
@@ -510,6 +563,8 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
     if (/^\\/admin\\/settings\\/(equipment|inventory|folder-colors|nav-menu|roll-products|supplies)$/.test(path) && method === "PUT") {
       D[path] = Object.assign({}, D[path]||{}, body); return J(Object.assign({success:true}, D[path])); }
     if (/^\\/admin\\/invoices/.test(path)) return demoInvoice(path, method, body);
+    var ms = path.match(/^\\/admin\\/requests\\/(\\d+)\\/(messages(?:\\/.*)?|pinned-update)$/);
+    if (ms) { var mq=findReq(ms[1]); return mq ? demoMessages(mq, ms[2], method, body, opts.body) : J({detail:"Not found"}, 404); }
     var mid = path.match(/^\\/admin\\/requests\\/(\\d+)\\/([a-z-]+)$/);
     if (mid) {
       var r = findReq(mid[1]); var act = mid[2];
@@ -542,7 +597,13 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
           customer_reply:est.customer_quote};
         return J({success:true, request:r});
       }
-      if (act === "payment") { Object.assign(r, body); return J({success:true, request:r}); }
+      if (act === "calc-quote") { r.calc_quote = body.calc_quote; return J({success:true}); }
+      if (act === "payment") { /* same rules as the app: paid moves a job to Paid, never back from Printing or later */
+        var ps = body.state || (body.paid?"paid":"unpaid"); r.payment_state=ps; r.paid=ps==="paid";
+        if (r.paid) { r.paid_at=r.paid_at||new Date().toISOString();
+          if (["Printing","Assembling","Shipped","Completed","Archived"].indexOf(r.status)<0) r.status="Paid"; }
+        else { r.paid_at=null; r.deposit_paid=ps==="partial"; }
+        return J({success:true, request:r}); }
       if (act === "details" || act === "job-details") {
         Object.keys(body).forEach(function(k){ if(body[k]!==undefined) r[k]=body[k]; });
         return J({success:true, request:r});
@@ -569,7 +630,7 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
       list.unshift(nr); return J(Object.assign({success:true}, nr));
     }
     return J({success:true, demo:true});
-  };
+  }
 })();
 </script>
 <style>
@@ -577,7 +638,7 @@ try{ localStorage.setItem("mq_tour_offered","1"); localStorage.setItem("mq_tour_
 #mq-demo-bar a{color:#33ccff;text-decoration:none}#mq-demo-bar a:hover{text-decoration:underline}
 /* framed-view sizing: smaller header logo */
 header .brand img{height:56px!important}
-#email-view .settings-tabs >:not([data-tab="inventory"]):not([data-tab="appearance"]){display:none!important}
+#email-view .settings-tabs >:not([data-tab="appearance"]){display:none!important}
 </style>
 """
     marker = "<script>\nconst API_BASE="
@@ -599,9 +660,10 @@ header .brand img{height:56px!important}
     tail = """<script>
 /* demo: settings disabled everywhere (setup checklist etc.) */
 window.openEmailImport = function(){ try{ toast("Settings are disabled in this demo.","error"); }catch(e){} };
-/* demo: Inventory and the theme picker are the two Settings pages that stay open to visitors */
+/* demo: the theme picker is the one Settings page that stays open to visitors */
 window.openSettingsTab = function(n){
-  if (n !== "inventory" && n !== "appearance") return window.openEmailImport();
+  if (n === "inventory") return openInventory();
+  if (n !== "appearance") return window.openEmailImport();
   closeAllOverlays(); document.getElementById("email-view").classList.remove("hidden"); showSettingsTab(n);
 };
 /* demo: prefill the quote calculator with a sample job on every selection */
